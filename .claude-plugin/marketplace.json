@@ -1,0 +1,5 @@
+{
+  "name": "claude-code-image-open",
+  "owner": { "name": "WarmWar" },
+  "plugins": [{ "name": "image-open", "source": "./" }]
+}
