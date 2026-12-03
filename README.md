@@ -44,3 +44,7 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 
 - Thumbnails use the terminal `Raster` element, which draws 16 levels per colour channel; gradients show steps.
 - Two MCP image calls running at the same time can swap their files (new files are found by diffing the session's `tool-results` folder).
+
+## License
+
+MIT (see `LICENSE`).
