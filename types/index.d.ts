@@ -5,6 +5,8 @@ export type ImageEntry = {
   label: string
   /** Where the image came from. */
   kind: 'paste' | 'mcp' | 'read'
+  /** The N of the prompt's [Image #N] mark (paste); absent: the file name's number. */
+  pasteNo?: number
   /** The tool call that produced it (mcp / read). */
   toolUseId?: string
   /** When it was recorded, ms since the epoch. */

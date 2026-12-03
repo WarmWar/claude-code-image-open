@@ -9,7 +9,7 @@ A Claude Code mod for terminals that cannot draw real images (for example Wave, 
 
 Images it tracks:
 
-- images pasted into the prompt (`[Image #N]`),
+- images pasted into the prompt (`[Image #N]`), from the clipboard or as a file path (Wave pastes images as a path; the mod then keeps the copy Claude Code sends to the model),
 - images Claude reads with the `Read` tool,
 - image results of the MCP servers `unreal-mcp` and `blender` (the `MCP_IMAGE_TOOLS` pattern in `hooks/register.tsx`; widen it for other servers, but note that a `tool.call` hook on a tool turns off some engine behaviour for it).
 

@@ -232,6 +232,33 @@ async function thumbCards($: EngineInterface, e: RenderInput<'ToolUse' | 'ToolGr
   )
 }
 
+const MEDIA_EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' }
+
+/**
+ * Writes one attachment of the prompt in flight to the scratchpad and returns the file; undefined
+ * when the engine does not hand out its bytes. The bytes are the engine's (resized) copy.
+ */
+async function saveMedia($: EngineInterface, id: string | undefined, scratchpadDir: string, now: number, i: number) {
+  if (!id) {
+    return undefined
+  }
+  let b64 = ''
+  let mediaType = ''
+  let offset: number | undefined
+  do {
+    const part = await $.prompt.media({ id, offset })
+    if (part.base64 === undefined) {
+      return undefined
+    }
+    b64 += part.base64
+    mediaType = part.mediaType
+    offset = part.next
+  } while (offset !== undefined)
+  const file = `${scratchpadDir}\\image-open-paste-${now}-${i}.${MEDIA_EXT[mediaType] ?? 'png'}`
+  await $.fs.write(file, { base64: b64 })
+  return file
+}
+
 /** Runs the mod's own bookkeeping so that a failure in it never blocks the prompt or the tool call. */
 async function guard($: EngineInterface, what: string, work: () => Promise<void>) {
   try {
@@ -242,25 +269,39 @@ async function guard($: EngineInterface, what: string, work: () => Promise<void>
 }
 
 export const register: Register = on => {
-  // Pasted images: after a prompt with image attachments, pick up <session tmp>/images/N.*.
+  // Pasted images. The i-th image attachment is the i-th [Image #N] mark of the text. Its file is
+  // <session tmp>/images/N.* when the engine wrote one (a clipboard paste); otherwise (a pasted
+  // file path, as Wave pastes images) its bytes are read here, while the submission is in flight,
+  // and written to the scratchpad. Thumbnails are made after next(e), so the prompt is not held.
   on('prompt.submit', async ($, e, next) => {
-    const result = await next(e)
-    if (!e.attachments?.some(a => a.type === 'image')) {
-      return result
+    const images = (e.attachments ?? []).filter(a => a.type === 'image')
+    if (images.length === 0) {
+      return next(e)
     }
+    const add: ImageEntry[] = []
     await guard($, '記錄貼上的圖', async () => {
       const { scratchpadDir } = await $.session.info()
       if (!scratchpadDir) {
         return
       }
       const dir = `${parentDir(scratchpadDir)}\\images`
+      const engineFiles = [...(await listFiles($, dir))].filter(n => PASTE_FILE.test(n))
+      const marks = [...e.text.matchAll(/\[Image #(\d+)\]/g)].map(m => Number(m[1]))
       const now = await $.clock.now()
-      const add: ImageEntry[] = [...(await listFiles($, dir))]
-        .filter(n => PASTE_FILE.test(n))
-        .sort((a, b) => parseInt(a, 10) - parseInt(b, 10))
-        .map(n => ({ path: `${dir}\\${n}`, label: `貼上 #${parseInt(n, 10)}`, kind: 'paste' as const, at: now }))
-      await addEntries($, add)
+      for (const [i, a] of images.entries()) {
+        const no = marks[i]
+        const own = no === undefined ? undefined : engineFiles.find(n => parseInt(n, 10) === no)
+        const path = own ? `${dir}\\${own}` : await saveMedia($, a.id, scratchpadDir, now, i)
+        if (!path) {
+          continue
+        }
+        add.push({ path, label: `貼上 #${no ?? i + 1}`, kind: 'paste', pasteNo: no, at: now })
+      }
     })
+    const result = await next(e)
+    if (add.length > 0) {
+      await guard($, '記錄貼上的圖', () => addEntries($, add))
+    }
     return result
   })
 
@@ -425,7 +466,7 @@ export const register: Register = on => {
       return row
     }
     const mine = (await read($, entries)).filter(
-      x => x.kind === 'paste' && nums.has(parseInt(baseName(x.path), 10)),
+      x => x.kind === 'paste' && nums.has(x.pasteNo ?? parseInt(baseName(x.path), 10)),
     )
     if (mine.length === 0) {
       return row
