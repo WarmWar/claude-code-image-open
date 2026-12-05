@@ -55,15 +55,53 @@ async function addEntries($: EngineInterface, add: ImageEntry[]) {
   await update($, isHidden, () => false)
 }
 
-/** Thumbnail width in cells; each cell is two pixels stacked (upper half block). */
-const THUMB_COLS = 32
-/** Tallest thumbnail in pixels (= 2 × rows): keeps portrait images to 16 rows. */
-const THUMB_MAX_PX = 32
+/**
+ * Thumbnail width in cells, and the most rows one takes: a 16:9 image at full width. An image
+ * taller than that is made narrower instead.
+ */
+const THUMB_COLS = 96
+const THUMB_MAX_ROWS = 27
+/** Pixels sampled per cell: 4 across, 8 down. A cell is about 1:2, so each pixel is square. */
+const SUB_W = 4
+const SUB_H = 8
+const SUB_N = SUB_W * SUB_H
 /** Ends every cache file name made at the current size; an entry whose thumb lacks it is remade. */
-const THUMB_SUFFIX = `-${THUMB_COLS}x${THUMB_MAX_PX}.ppm`
-const UPPER_HALF = 0x2580
+const THUMB_SUFFIX = `-${THUMB_COLS}x${THUMB_MAX_ROWS}c.ppm`
 
-type Thumb = { columns: number; rows: number; cells: string }
+/** Neighbouring cells of one row that share their two colors. */
+type Run = { text: string; color: string; backgroundColor: string }
+type Thumb = { columns: number; lines: Run[][] }
+
+/** A block glyph and the pixels of a cell its foreground covers (index = y * 4 + x). */
+type Glyph = { codePoint: number; bits: number[] }
+
+const glyph = (codePoint: number, isFore: (x: number, y: number) => boolean): Glyph => {
+  const bits: number[] = []
+  for (let y = 0; y < SUB_H; y++) {
+    for (let x = 0; x < SUB_W; x++) {
+      if (isFore(x, y)) bits.push(y * SUB_W + x)
+    }
+  }
+  return { codePoint, bits }
+}
+
+/**
+ * Every way a cell is split in two colors. A glyph that is another with its colors swapped
+ * (▄ for ▀, the three-quadrant blocks) is left out: it is the same split.
+ */
+const GLYPHS: Glyph[] = [
+  glyph(0x2580, (_x, y) => y < 4), // ▀
+  glyph(0x258c, x => x < 2), // ▌
+  glyph(0x2598, (x, y) => x < 2 && y < 4), // ▘
+  glyph(0x259d, (x, y) => x >= 2 && y < 4), // ▝
+  glyph(0x2596, (x, y) => x < 2 && y >= 4), // ▖
+  glyph(0x2597, (x, y) => x >= 2 && y >= 4), // ▗
+  glyph(0x259a, (x, y) => (x < 2) === (y < 4)), // ▚
+  // ▁▂▃ ▅▆▇: the lower k eighths.
+  ...[1, 2, 3, 5, 6, 7].map(k => glyph(0x2580 + k, (_x, y) => y >= SUB_H - k)),
+  glyph(0x258e, x => x < 1), // ▎ left quarter
+  glyph(0x258a, x => x < 3), // ▊ left three quarters
+]
 
 /**
  * Decoded thumbnails by cache file path. Module memory, so a reload starts it empty and the
@@ -82,7 +120,7 @@ const hashPath = (s: string) => {
   return (h >>> 0).toString(16).padStart(8, '0')
 }
 
-// The lib here is es2023 (no Uint8Array base64 helpers); the runtime declares atob / btoa.
+// The lib here is es2023 (no Uint8Array base64 helpers); the runtime declares atob.
 function base64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64)
   const out = new Uint8Array(bin.length)
@@ -90,15 +128,11 @@ function base64ToBytes(b64: string): Uint8Array {
   return out
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let bin = ''
-  for (let k = 0; k < bytes.length; k += 0x2000) {
-    bin += String.fromCharCode(...bytes.subarray(k, k + 0x2000))
-  }
-  return btoa(bin)
-}
-
-/** Binary PPM (P6, maxval 255) → raster cells, two pixel rows per cell row. */
+/**
+ * Binary PPM (P6, maxval 255) of 4×8 pixels per cell → the thumbnail's rows of colored glyphs.
+ * Each cell takes the glyph whose two groups of pixels are the most alike within themselves:
+ * the split with the largest sum of |group sum|² / group size has the least squared error.
+ */
 function ppmToThumb(bytes: Uint8Array): Thumb | null {
   let i = 0
   const at = (k: number) => bytes[k] ?? 0
@@ -116,24 +150,68 @@ function ppmToThumb(bytes: Uint8Array): Thumb | null {
   if (token() !== 'P6') return null
   const width = Number(token())
   const height = Number(token())
-  if (token() !== '255' || !(width > 0) || !(height > 0)) return null
+  if (token() !== '255' || !(width > 0) || !(height > 0) || width % SUB_W !== 0 || height % SUB_H !== 0) return null
   i++ // the one whitespace byte before the pixels
   if (bytes.length - i < width * height * 3) return null
-  const rows = Math.ceil(height / 2)
-  const words = new Uint32Array(width * rows * 3)
-  const px = (x: number, y: number) => {
-    const o = i + (y * width + x) * 3
-    return (at(o) << 16) | (at(o + 1) << 8) | at(o + 2)
-  }
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < width; c++) {
-      const w = (r * width + c) * 3
-      words[w] = UPPER_HALF
-      words[w + 1] = px(c, 2 * r)
-      words[w + 2] = 2 * r + 1 < height ? px(c, 2 * r + 1) : 0x01000000
+  const columns = width / SUB_W
+  const rows = height / SUB_H
+  const r = new Float64Array(SUB_N)
+  const g = new Float64Array(SUB_N)
+  const b = new Float64Array(SUB_N)
+  const hex = (cr: number, cg: number, cb: number, n: number) =>
+    `#${((Math.round(cr / n) << 16) | (Math.round(cg / n) << 8) | Math.round(cb / n)).toString(16).padStart(6, '0')}`
+  const lines: Run[][] = []
+  for (let cy = 0; cy < rows; cy++) {
+    const line: Run[] = []
+    for (let cx = 0; cx < columns; cx++) {
+      let tr = 0
+      let tg = 0
+      let tb = 0
+      for (let sy = 0; sy < SUB_H; sy++) {
+        for (let sx = 0; sx < SUB_W; sx++) {
+          const o = i + ((cy * SUB_H + sy) * width + cx * SUB_W + sx) * 3
+          const k = sy * SUB_W + sx
+          tr += r[k] = at(o)
+          tg += g[k] = at(o + 1)
+          tb += b[k] = at(o + 2)
+        }
+      }
+      let best = -1
+      let text = ' '
+      let color = ''
+      let backgroundColor = ''
+      for (const c of GLYPHS) {
+        let fr = 0
+        let fg = 0
+        let fb = 0
+        for (const k of c.bits) {
+          fr += r[k] ?? 0
+          fg += g[k] ?? 0
+          fb += b[k] ?? 0
+        }
+        const n = c.bits.length
+        const m = SUB_N - n
+        const br = tr - fr
+        const bg = tg - fg
+        const bb = tb - fb
+        const score = (fr * fr + fg * fg + fb * fb) / n + (br * br + bg * bg + bb * bb) / m
+        if (score > best) {
+          best = score
+          text = String.fromCodePoint(c.codePoint)
+          color = hex(fr, fg, fb, n)
+          backgroundColor = hex(br, bg, bb, m)
+        }
+      }
+      const last = line[line.length - 1]
+      if (last && last.color === color && last.backgroundColor === backgroundColor) {
+        last.text += text
+      } else {
+        line.push({ text, color, backgroundColor })
+      }
     }
+    lines.push(line)
   }
-  return { columns: width, rows, cells: bytesToBase64(new Uint8Array(words.buffer)) }
+  return { columns, lines }
 }
 
 /** The decoded thumbnail of a cache file: memory first, else one read of the file. */
@@ -164,7 +242,10 @@ async function makeThumb($: EngineInterface, image: string): Promise<string | un
   }
   const file = `${scratchpadDir}\\image-open-thumb-${hashPath(image)}${THUMB_SUFFIX}`
   if (!(await $.fs.exists(file))) {
-    const vf = `scale=w=${THUMB_COLS}:h=${THUMB_MAX_PX}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=area`
+    // Rows by the image's aspect (a cell is two columns tall), at least 1; past the most rows, narrower.
+    const rows = `round(${THUMB_COLS}*ih/iw/2)`
+    const columns = `if(gt(${rows},${THUMB_MAX_ROWS}),max(1,round(${THUMB_MAX_ROWS}*2*iw/ih)),${THUMB_COLS})`
+    const vf = `scale=w='${SUB_W}*${columns}':h='${SUB_H}*clip(${rows},1,${THUMB_MAX_ROWS})':flags=area`
     const ran = await $.process.run(
       ['ffmpeg', '-y', '-v', 'error', '-i', toWin(image), '-vf', vf, '-frames:v', '1', '-c:v', 'ppm', '-f', 'image2', file],
       { timeoutMs: 15000 },
@@ -203,19 +284,32 @@ async function openImage($: EngineInterface, entry: ImageEntry) {
 }
 
 /**
- * One card per image: its thumbnail (terminal only; Raster exists nowhere else) over its open
- * button. Reads only memory or the cache file, never runs ffmpeg, since it runs on every redraw.
+ * One card per image: its thumbnail over its open button. The thumbnail is Text, one run per
+ * stretch of cells with the same two colors (truecolor; a Raster would round each channel to 16
+ * levels), and terminal only: block glyphs make a picture only on a grid of cells. Reads only
+ * memory or the cache file, never runs ffmpeg, since it runs on every redraw.
  */
 async function thumbCards($: EngineInterface, e: RenderInput<'ToolUse' | 'ToolGroup' | 'UserMessage'>, list: ImageEntry[]) {
-  const { Box, Button } = $.ui.resolve(e)
+  const { Box, Button, Text } = $.ui.resolve(e)
   const cards = []
-  for (const [i, x] of list.entries()) {
+  for (const x of list) {
     let pic = null
     if (e.surface === 'terminal' && x.thumb) {
       const t = await loadThumb($, x.thumb)
       if (t) {
-        const { Raster } = $.ui.resolve(e)
-        pic = <Raster key={`thumb${i}`} columns={t.columns} rows={t.rows} cells={t.cells} />
+        pic = (
+          <Box flexDirection="column" flexShrink={0} width={t.columns}>
+            {t.lines.map((line, y) => (
+              <Text key={`line${y}`}>
+                {line.map((run, k) => (
+                  <Text key={`run${k}`} color={run.color} backgroundColor={run.backgroundColor}>
+                    {run.text}
+                  </Text>
+                ))}
+              </Text>
+            ))}
+          </Box>
+        )
       }
     }
     cards.push(

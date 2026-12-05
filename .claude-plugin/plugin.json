@@ -1,6 +1,6 @@
 {
   "name": "image-open",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Thumbnails and buttons that open session images (pasted, MCP screenshots, Read images) in the Windows viewer",
   "license": "MIT",
   "types": "./types/index.d.ts"

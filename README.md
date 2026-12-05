@@ -2,7 +2,7 @@
 
 A Claude Code mod for terminals that cannot draw real images (for example Wave, Windows Terminal, VS Code's terminal on Windows). It keeps track of the images in a session and lets you see and open them:
 
-- **Thumbnails**: a small colour-block preview (upper half block `▀`, 32 columns wide) under each tool row that produced an image, and under a prompt that pasted one. Enough to tell images apart, not to read detail.
+- **Thumbnails**: a colour-block preview, 96 columns wide and at most 27 rows tall (a 16:9 image; a taller one is made narrower), under each tool row that produced an image, and under a prompt that pasted one. Each cell is the block glyph (half, quadrant or eighth blocks) and the two truecolor colours that fit the image best. Enough to see what an image shows, not to read small text.
 - **Band above the prompt**: buttons for the five newest images, newest first, plus `隱藏` (hide).
 - **`/img`**: `/img` opens the newest image, `/img N` the N-th newest, `/img list` lists them all. Output is display-only; it does not enter the model's context.
 - **Open**: images open in the default Windows viewer (`explorer.exe <path>`).
@@ -42,7 +42,7 @@ In the desktop app, where `/plugin` does not run: click + next to the prompt box
 
 ## Notes
 
-- Thumbnails use the terminal `Raster` element, which draws 16 levels per colour channel; gradients show steps.
+- Thumbnails are drawn as coloured `Text`, so the terminal needs truecolor and a font (or renderer) that draws the block elements U+2580 to U+259F edge to edge.
 - Two MCP image calls running at the same time can swap their files (new files are found by diffing the session's `tool-results` folder).
 
 ## License

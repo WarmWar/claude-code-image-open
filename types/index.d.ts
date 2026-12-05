@@ -11,7 +11,7 @@ export type ImageEntry = {
   toolUseId?: string
   /** When it was recorded, ms since the epoch. */
   at: number
-  /** The thumbnail's cached PPM in the session scratchpad; absent when none was made. */
+  /** The thumbnail's cached PPM (4×8 pixels per cell) in the session scratchpad; absent when none was made. */
   thumb?: string
 }
 
